@@ -1,6 +1,6 @@
 import cv2
 from pupil_apriltags import Detector
-import os
+import os, os.path
 from pathlib import Path
 import numpy as np
 import csv
@@ -10,6 +10,11 @@ import pandas as pd
 from scipy.spatial.transform import Rotation as R
 from scipy.interpolate import make_smoothing_spline
 from scipy.spatial.transform import Rotation as R, Slerp
+from mpl_toolkits.mplot3d import proj3d
+import trimesh
+from fast_simplification import simplify
+from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
 print(cv2.__version__)
 zed = sl.Camera()
 init_params = sl.InitParameters()
@@ -205,10 +210,6 @@ def getMarkerSize(markerId, shape):
 
 def cornerStone(markerSize):
     h=markerSize/2
-    # return np.array([[-h, -h, 0.0],
-    #                 [h, -h, 0.0],
-    #                 [h, h, 0.0],
-    #                 [-h, h, 0.0]])
     return np.array([
         [-h,  h, 0.0],   # top-left
         [ h,  h, 0.0],   # top-right
@@ -271,7 +272,6 @@ def markerPose(markerId, shape, markerCorner, markerMiddle, side, cameraMatrix, 
     
     CornerPoints = cornerStone(float(Size))
     CornerPoints = CornerPoints.reshape(4, 3).astype(np.float32)
-    # imagePoint = markerCorner.reshape(4,2).astype(np.float32)
     imagePoint = markerCorner[[3, 2, 1, 0]].astype(np.float32)
     for i, (x,y) in enumerate(markerCorner):
         cv2.putText(side, str(i), (int(x), int(y)),
@@ -327,10 +327,337 @@ def posePicker(mids_obj, T_cam_tracked_obj, side, cameraMatrix, distortionCoeffi
 
     return T_cam_obj
 
-def detection(shape, zed_data, distance=None, tag=None, degrees=None):
-    T_base_reference = None
-    frame_choice_end = zed_data["frame_end"]
-    while int(zed.get_svo_position()) <= frame_choice_end:
+def figure_plotting(Tvec_pose, current_experiment_number, file_name, axes_choice, experiment, Roll = False):
+
+    print("Total frames:", total_frames)
+    step = 10
+    
+    valid_frames = [
+        frame
+        for frame in sorted(Tvec_pose.keys())
+        if Tvec_pose[frame] is not None
+    ]
+    
+    positions = np.array([
+        Tvec_pose[frame][:3, 3]
+        for frame in valid_frames
+        if Tvec_pose[frame] is not None
+    ])
+
+    pose_data = np.array([
+        H_to_pose(Tvec_pose[frame])
+        for frame in valid_frames
+        if Tvec_pose[frame] is not None
+    ])
+
+    experimental_data[f"experiment {experiment_i}"] = {
+        "positions" : positions,
+        "poses" : pose_data,
+        "frames" : np.array(valid_frames),
+        "csv" : None,
+        "name" : None
+    }
+    start_frame = 0
+    end_frame = len(valid_frames)-1
+
+
+    fig = plt.figure()
+    ax = fig.add_subplot(111, projection="3d")
+
+    # if Roll:
+    #     ax.set_title(f"{experiments[experiment_number-1]} experiment(n={Path(file_name).stem.split("_")[-1]})")
+    #     x = np.zeros(len(valid_frames))
+    #     y = np.zeros(len(valid_frames))
+    #     z = np.zeros(len(valid_frames))
+
+    # else:
+        # ax.set_title(f"{experiments[experiment_number-1]} experiment(n={int(Path(file_name).stem.split("_")[-1])})")
+    ax.set_title(f"{experiments[experiment_number-1]} experiment(n={(Path(file_name).stem.split("_")[-1])})")
+    x = positions[:, 0]
+    y = positions[:, 1]
+    z = positions[:, 2]
+    trajectory = np.column_stack([x,y,z])
+
+
+    
+
+    if experiment == "Straight":
+        line = np.array([[x[0], y[0], z[0]],[x[0]-0.5, y[0], z[0]]])
+        ax.plot(line[:,0], line[:,1], line[:,2], label = "Expected path")
+        difference = np.sqrt((x[0]-0.5-x[-1])**2 + (y[0]-y[-1])**2 + (z[0]- z[-1])**2)
+        ax.text(x[0]-0.5, y[0], z[0], f"Difference = {round(difference * 100, 2)} cm")
+        ax.scatter(x[0]-0.5, y[0], z[0], label = "Expected end point")
+    
+    if not Roll and experiment != "Railroad" and (experiment != "Contour (HemiSphere)" or experiment != "Contour (Skates)"):
+        ax.plot(x, y, z)
+    
+    if Roll:
+        ax.scatter(x[0], y[0], z[0], label="Start")
+        ax.scatter(x[0], y[0], z[0], label="End")
+    else:
+        ax.scatter(x[0], y[0], z[0], label="Start")
+        ax.scatter(x[-1], y[-1], z[-1], label="End")
+    max_range = max(
+        x.max() - x.min(),
+        y.max() - y.min(),
+        z.max() - z.min()
+    )
+
+    if axes_choice == 1:
+        for i in range(0, len(valid_frames), step):
+            frame = valid_frames[i]
+            R_mat = Tvec_pose[frame][:3,:3]
+
+            x_axis = R_mat[:, 0] * axis_length
+            y_axis = R_mat[:, 1] * axis_length
+            z_axis = R_mat[:, 2] * axis_length
+
+            if Roll:
+                axes = [
+                    ("X", x_axis),
+                    ("Y", y_axis),
+                    ("Z", z_axis)
+                ]
+                arrow_length = 0.5
+                for name, axis_vec in axes:
+                    
+                    ax.quiver(
+                        x[i], y[i], z[i],
+                        axis_vec[0], axis_vec[1], axis_vec[2],
+                        length = arrow_length
+                    )
+                    tip = np.array([x[i], y[i], z[i]]) + axis_vec  * arrow_length
+
+                    ax.text(
+                        tip[0], tip[1], tip[2],
+                        name
+                    )
+
+            else:
+                ax.quiver(
+                x[i], y[i], z[i],
+                x_axis[0], x_axis[1], x_axis[2]
+                )
+
+                ax.quiver(
+                    x[i], y[i], z[i],
+                    y_axis[0], y_axis[1], y_axis[2]
+                )
+
+                ax.quiver(
+                    x[i], y[i], z[i],
+                    z_axis[0], z_axis[1], z_axis[2]
+                )
+
+        if Roll:
+            start_frame = valid_frames[0]
+            R_start = Tvec_pose[start_frame][:3, :3]
+            x_axis = R_start[:, 0] * axis_length
+            y_axis = R_start[:, 1] * axis_length
+            z_axis = R_start[:, 2] * axis_length
+            axes = [
+                ("X", x_axis),
+                ("Y", y_axis),
+                ("Z", z_axis)
+            ]
+            for name, axis_vec in axes:
+                ax.quiver(
+                    x[0], y[0], z[0],
+                    axis_vec[0], axis_vec[1], axis_vec[2],
+                    linewidth = 5,
+                    color = "green",
+                    label = "Start"
+                )
+
+                tip = np.array([x[i], y[i], z[i]]) + axis_vec  * arrow_length
+
+                ax.text(
+                    tip[0], tip[1], tip[2],
+                    name
+                )
+            ax.text(
+                x[start_frame],
+                y[start_frame],
+                z[start_frame],
+                "START"
+            )
+
+
+            end_frame = valid_frames[-1]
+            R_end = Tvec_pose[end_frame][:3, :3]
+            x_axis = R_end[:, 0] * axis_length
+            y_axis = R_end[:, 1] * axis_length
+            z_axis = R_end[:, 2] * axis_length
+
+            axes = [
+                ("X", x_axis),
+                ("Y", y_axis),
+                ("Z", z_axis)
+            ]
+
+            for name, axis_vec in axes:
+                ax.quiver(
+                    x[-1], y[-1], z[-1],
+                    axis_vec[0], axis_vec[1], axis_vec[2],
+                    linewidth = 5,
+                    color = "black",
+                    label = "End"
+                )
+
+                tip = np.array([x[i], y[i], z[i]]) + axis_vec  * arrow_length
+
+                ax.text(
+                    tip[0], tip[1], tip[2],
+                    name
+                )
+
+            ax.text(
+                x[end_frame],
+                y[end_frame],
+                z[end_frame],
+                "END"
+            )
+
+    # Centre of each axis
+    x_mid = (x.max() + x.min()) / 2
+    y_mid = (y.max() + y.min()) / 2
+    z_mid = (z.max() + z.min()) / 2
+
+    half = max_range / 2
+
+    ax.set_xlim(x_mid - half, x_mid + half)
+    ax.set_ylim(y_mid - half, y_mid + half)
+    ax.set_zlim(z_mid - half, z_mid + half)
+
+    ax.set_box_aspect((1, 1, 1))
+    ax.set_xlabel("X [m]")
+    ax.set_ylabel("Y [m]")
+    ax.set_zlabel("Z [m]")
+    ax.legend()
+    if experiment == "Railroad":
+        rectangle_corners = np.array([[x[0], y[0], z[0]],[x[0], y[0], z[0] +0.66], [x[0]-0.645, y[0], z[0]+0.66], [x[0]-0.645, y[0], z[0]], [x[0], y[0], z[0]]])
+        corner_indices = []
+        ax.plot(rectangle_corners[:,0], rectangle_corners[:,1], rectangle_corners[:,2], label = "Expected path")
+        ax.view_init(elev=90, azim=90)
+
+        print("Order: Top left -> Bottom left -> Bottom right -> Top right")
+        i = 1
+        errors = []
+        closest_points = []
+        for p in trajectory:
+            segment_errors = []
+            segment_closest_points = []
+            for i in range(len(rectangle_corners) - 1):
+                a = rectangle_corners[i]
+                b = rectangle_corners[i + 1]    
+                distance, closest = point_to_segment_distance(p, a, b)
+                segment_errors.append(distance)
+                segment_closest_points.append(closest)
+
+            best_segment = np.argmin(segment_errors)
+            errors.append(segment_errors[best_segment])
+            closest_points.append(segment_closest_points[best_segment])
+
+        errors = np.array(errors)
+        errors = errors * 100
+        closest_points = np.array(closest_points)
+        scatter = ax.scatter(trajectory[:,0], trajectory[:,1], trajectory[:,2], c = errors, cmap = "viridis")
+
+        cbar = fig.colorbar(scatter, ax=ax)
+        cbar.set_label("Distance to expected path [cm]")
+
+    if experiment == "Contour (HemiSphere)" or experiment == "Contour (Skates)":
+        mesh = trimesh.load("Franka Emika Skatebaan 750x150x230.stl")
+        mesh.apply_scale(0.001)
+        T = np.eye(4)
+        T[:3,:3] = R.from_euler("x", 90, degrees=True).as_matrix()
+        if experiment == "Contour (HemiSphere)": 
+            T[:3,3] = [-.43, 0.6, 0.029]
+        elif experiment == "Contour (Skates)":
+            T[:3,3] = [-.41, 0.6, 0.029]
+        mesh.apply_transform(T)
+        corner_indices = []
+        ax.view_init(elev=25, azim=90)
+
+        print("Order: Top left -> Bottom left -> Bottom right -> Top right")
+        i = 1
+        errors = []
+        closest_points, distances, triangle_ids = trimesh.proximity.closest_point(mesh, trajectory)
+        errors = distances * 100
+        scatter = ax.scatter(trajectory[:,0], trajectory[:,1], trajectory[:,2], c = errors, cmap = "viridis")
+
+        cbar = fig.colorbar(scatter, ax=ax)
+        cbar.set_label("Distance to expected path [cm]")
+
+        centers = mesh.triangles_center
+
+
+        z_min = mesh.bounds[0, 2]
+        z_max = mesh.bounds[1, 2]
+
+        threshold = z_min + 0.15 * (z_max - z_min)
+        centers = mesh.triangles_center
+        normals = mesh.face_normals
+
+        height_mask = centers[:, 2] > threshold
+        normal_mask = normals[:, 2] > 0
+
+        top_mask = height_mask & normal_mask
+
+        top_triangles = mesh.triangles[top_mask]
+
+        mesh_collection = Poly3DCollection(
+            top_triangles,
+            alpha=0.2,
+            edgecolor="none"
+        )
+
+        ax.add_collection3d(mesh_collection)
+
+
+
+
+    if experiment == "Rectangle":
+        rectangle_corners = np.array([[x[0], y[0], z[0]],[x[0]-0.5, y[0], z[0]], [x[0]-0.5, y[0]-0.25, z[0]], [x[0], y[0]-0.25, z[0]], [x[0], y[0], z[0]]])
+        corner_indices = []
+        ax.plot(rectangle_corners[:,0], rectangle_corners[:,1], rectangle_corners[:,2], label = "Expected path")
+        ax.view_init(elev=90, azim=-90)
+
+        print("Order: Top left -> Bottom left -> Bottom right -> Top right")
+        corner_points = plt.ginput(4, show_clicks = True, timeout = 0)
+        x2, y2, _ = proj3d.proj_transform(x, y, z, ax.get_proj())
+        corner_indices = []
+        projected = ax.transData.transform(np.column_stack((x2, y2)))
+        i = 1
+        for cx, cy in corner_points:
+            
+            clicked = ax.transData.transform((cx, cy))
+            distances = np.linalg.norm(projected - clicked, axis = 1)
+            
+            corner_indices = np.argmin(distances)
+            measured = trajectory[corner_indices]
+            expected = rectangle_corners[i]
+            error = np.linalg.norm(measured - expected)
+            i += 1
+            ax.text(*measured, f"Difference = {round(error * 100, 2)} cm")
+            ax.scatter(*measured, label = "Measured corner")
+
+
+    plt.show(block = False)
+
+def point_to_segment_distance(p, a, b):
+    ab = b - a
+
+    t = np.dot(p - a, ab) / np.dot(ab, ab)
+    t = np.clip(t, 0, 1)
+
+    closest = a + t * ab
+    distance = np.linalg.norm(p - closest)
+
+    return distance, closest
+    
+    
+def process_frame(left_img, right_img, iteration, T_base_reference, shape, frame_contour_name = None, distance=None, tag=None, degrees=None):
         T_cam_marker_meas_right = {}
         T_cam_marker_meas_left = {}
         T_cam_base_right = {}
@@ -345,164 +672,197 @@ def detection(shape, zed_data, distance=None, tag=None, degrees=None):
         Tvec_base_obj_left = None
         Tvec_base_right = None
         Tvec_base_obj_right = None
+        used_clahe_L = False
+        used_clahe_R = False
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8,8))
+        left_g  = cv2.cvtColor(left_img, cv2.COLOR_BGR2GRAY)
+        right_g = cv2.cvtColor(right_img, cv2.COLOR_BGR2GRAY)
+        dL = detector.detect(left_g)
+        dR = detector.detect(right_g)
+
+        if len(dL) == 0:
+            dL = detector.detect(clahe.apply(left_g))
+            used_clahe_L = True
+
+        if len(dR) == 0:
+            dR = detector.detect(clahe.apply(right_g))
+            used_clahe_R = True
+
+        tag_ids_left = [tag.tag_id for tag in dL]
+        tag_ids_right = [tag.tag_id for tag in dR]
+
+        print("\nMarkers detected left:", tag_ids_left)
+        print("Markers detected right:", tag_ids_right)
+
+        if len(dL) == 0:
+            counters["left_missing"] += 1
+
+        if len(dR) == 0:
+            counters["right_missing"] += 1
+        
+        if shape == "Square":
+            marker_obj_dict = load_marker_obj_dict(r"C:\Users\wehao\Downloads\Objects\Cubegeometry.coord_systems_rel_Apriltag_fileCoM_semicolon.csv", obj_name="CoM")
+        elif shape == "Dodecahedron":
+            marker_obj_dict = load_marker_obj_dict(r"C:\Users\wehao\Downloads\Objects\Dodecacorrect.coord_systems_rel_Apriltag_fileCoM_semicolon.csv", obj_name="CoM")
+        elif shape == "Icosahedron":
+            marker_obj_dict = load_marker_obj_dict(r"C:\Users\wehao\Downloads\Objects\Truncasted icosahedron.coord_systems_rel_Apriltag_fileCoM_semicolon.csv", obj_name="CoM")
+        elif shape == "Winged":
+            marker_obj_dict = load_marker_obj_dict(r"C:\Users\wehao\Downloads\Objects\LFD_handle_REV-1.1_WC.coord_systems_rel_test_fileCoM_semicolon_version4.csv", obj_name="CoM")
+            if frame_contour_name == "skates":
+                marker_obj_dict[Endeffector][2, 3] = marker_obj_dict[Endeffector][2, 3] - skate_length
+            elif frame_contour_name == "hemisphere":
+                marker_obj_dict[Endeffector][2, 3] = marker_obj_dict[Endeffector][2, 3] - hemi_sphere_length
+
+        base_plate_dict = load_marker_obj_dict(r"C:\Users\wehao\Downloads\Objects\baseplate(Correct orientation).coord_systems_rel_Trial_fileCoM_semicolon.csv", obj_name="CoM")
+        for c in dL:  
+            for l in range(c.corners.shape[0]):
+                cv2.circle(left_img, center=(int(c.corners[l][0]), int(c.corners[l][1])), radius=5, color=(0, 0,250))
+
+            if c.tag_id in sizeByShape["BasePlate"]:
+                mids_base_left.append(c.tag_id)
+                markerPose(c.tag_id, "BasePlate", c.corners, c.center, left_img, cameraMatrixLeft, distortionCoefficientsLeft, T_cam_base_left)
+
+            if c.tag_id in sizeByShape[shape]:
+                mids_obj_left.append(c.tag_id)
+                markerPose(c.tag_id, shape, c.corners, c.center, left_img, cameraMatrixLeft, distortionCoefficientsLeft, T_cam_marker_meas_left)
+
+        Tvec_obj_left = posePicker(mids_obj_left, T_cam_marker_meas_left, left_img, cameraMatrixLeft, distortionCoefficientsLeft, marker_obj_dict, "left")
+        if Tvec_obj_left is not None:
+            Tvec_ee_left = Tvec_obj_left @ np.linalg.inv(marker_obj_dict[Endeffector])
+            t_ee_left = Tvec_ee_left[:3, 3]
+            r_ee_left, _ = cv2.Rodrigues(Tvec_ee_left[:3, :3])
+            cv2.drawFrameAxes(left_img, cameraMatrixLeft, distortionCoefficientsLeft, r_ee_left, t_ee_left, 0.02)
+
+        if mids_base_left:
+            Tvec_base_left = posePicker(mids_base_left, T_cam_base_left, left_img, cameraMatrixLeft, distortionCoefficientsLeft, base_plate_dict, "left")
+            if Tvec_base_left is not None and T_base_reference is None:
+                T_base_reference = Tvec_base_left.copy()
+
+        if Tvec_ee_left is not None and T_base_reference is not None:
+            Tvec_base_obj_left = (np.linalg.inv(T_base_reference) @ Tvec_ee_left)
+            Tvec_pose_left[iteration] = Tvec_base_obj_left.copy()
+
+        else:
+            Tvec_pose_left[iteration] = None     
+
+        for d in dR:  
+            for f in range(d.corners.shape[0]):
+                cv2.circle(right_img, center=(int(d.corners[f][0]), int(d.corners[f][1])), radius=5, color=(0, 0,250))
+            if d.tag_id in sizeByShape["BasePlate"]:
+                mids_base_right.append(d.tag_id)
+                markerPose(d.tag_id, "BasePlate", d.corners, d.center, right_img, cameraMatrixRight, distortionCoefficientsRight, T_cam_base_right)
+
+            if d.tag_id in sizeByShape[shape]:
+                mids_obj_right.append(d.tag_id)
+                markerPose(d.tag_id, shape, d.corners, d.center, right_img, cameraMatrixRight, distortionCoefficientsRight, T_cam_marker_meas_right)
+
+        Tvec_obj_right = posePicker(mids_obj_right, T_cam_marker_meas_right, right_img, cameraMatrixRight, distortionCoefficientsRight, marker_obj_dict, "right")
+        if Tvec_obj_right is not None:
+            Tvec_ee_right = Tvec_obj_right @ np.linalg.inv(marker_obj_dict[Endeffector])
+            t_ee = Tvec_ee_right[:3, 3]
+            r_ee, _ = cv2.Rodrigues(Tvec_ee_right[:3, :3])
+            cv2.drawFrameAxes(right_img, cameraMatrixRight, distortionCoefficientsRight, r_ee, t_ee, 0.02)
+
+        if mids_base_right:
+            Tvec_base_right = posePicker(mids_base_right, T_cam_base_right, right_img, cameraMatrixRight, distortionCoefficientsRight, base_plate_dict, "right")
+
+        if Tvec_ee_right is not None and Tvec_base_right is not None:
+                Tvec_base_obj_right = np.linalg.inv(Tvec_base_right) @ Tvec_ee_right
+                Tvec_pose_right[iteration] = Tvec_base_obj_right.copy()
+                
+        else:
+            Tvec_pose_right[iteration] = None   
+
+        cv2.imshow('detecting markers left', left_img)
+        cv2.imshow('detecting markers right', right_img)
+
+        print(used_clahe_L, used_clahe_R)
+
+        print(f"Currently inspecting:"
+                f"{tag + ' ' if tag else ' '}"
+                f"{shape + " at "}"
+                f"{degrees + "°" + ' ' if degrees else ''}" 
+                f"{distance}")
+        return T_base_reference, Tvec_pose_left
+
+
+
+
+def detection(shape, contour_name = None,path=None, zed_data = None, distance=None, tag=None, degrees=None, number_files = None, iteration = None, T_base_reference = None):
+    
+    if path is None and zed_data is None:
+        print("Provide image or zed data")
+
+    if zed_data is not None and path is not None:
+        print("Provide only one of either image or zed data")
+
+    if path is not None:
+        image = cv2.imread(path)
+        T_base_reference, Tvec_pose_left = process_frame(image, image, iteration, T_base_reference, shape, frame_contour_name = contour_name)
+        
+
+
+    else: 
+        frame_choice_end = zed_data["frame_end"]
         zed_left = zed_data["zed_left"]
         zed_right = zed_data["zed_right"]
         runtime_params = zed_data["runtime_params"]
         depth_zed = zed_data["depth"]
-        err = zed.grab(runtime_params)
-        frame_position = zed.get_svo_position()
-        used_clahe_L = False
-        used_clahe_R = False
-        
-        
-        
-        if err == sl.ERROR_CODE.SUCCESS:
-            zed.retrieve_image(zed_left, sl.VIEW.LEFT)
-            zed.retrieve_image(zed_right, sl.VIEW.RIGHT)
-            zed.retrieve_measure(depth_zed, sl.MEASURE.DEPTH)
-            frame_left = zed_left.get_data()
-            depth_map = depth_zed.get_data()
-            frame_right = zed_right.get_data()
-            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8,8))
-            left_g  = cv2.cvtColor(frame_left, cv2.COLOR_BGR2GRAY)
-            right_g = cv2.cvtColor(frame_right, cv2.COLOR_BGR2GRAY)
-            frame = zed_left.get_data()
-            height  = frame.shape[:2]
-            dL = detector.detect(left_g)
-            dR = detector.detect(right_g)
+        while zed.get_svo_position() <= frame_choice_end:
+                err = zed.grab(runtime_params)
+                frame_position = zed.get_svo_position()
+                if err == sl.ERROR_CODE.SUCCESS:
+                    zed.retrieve_image(zed_left, sl.VIEW.LEFT)
+                    zed.retrieve_image(zed_right, sl.VIEW.RIGHT)
+                    zed.retrieve_measure(depth_zed, sl.MEASURE.DEPTH)
+                    frame_left = zed_left.get_data()
+                    depth_map = depth_zed.get_data()
+                    frame_right = zed_right.get_data()
+                    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8,8))
+                    T_base_reference, Tvec_pose_left = process_frame(frame_left, frame_right, frame_position, T_base_reference, shape)
+                    if cv2.waitKey(1) & 0xFF == ord("q"):
+                        break
 
-            
+                elif err == sl.ERROR_CODE.END_OF_SVOFILE_REACHED:
+                    print("End of SVO reached")
+                    break
 
-            if len(dL) == 0:
-                dL = detector.detect(clahe.apply(left_g))
-                used_clahe_L = True
-
-            if len(dR) == 0:
-                dR = detector.detect(clahe.apply(right_g))
-                used_clahe_R = True
-
-            tag_ids_left = [tag.tag_id for tag in dL]
-            tag_ids_right = [tag.tag_id for tag in dR]
-
-            print("\nMarkers detected left:", tag_ids_left)
-            print("Markers detected right:", tag_ids_right)
-
-            if len(dL) == 0:
-                counters["left_missing"] += 1
-
-            if len(dR) == 0:
-                counters["right_missing"] += 1
-            
-            if shape == "Square":
-                marker_obj_dict = load_marker_obj_dict(r"C:\Users\wehao\Downloads\Objects\Cubegeometry.coord_systems_rel_Apriltag_fileCoM_semicolon.csv", obj_name="CoM")
-            elif shape == "Dodecahedron":
-                marker_obj_dict = load_marker_obj_dict(r"C:\Users\wehao\Downloads\Objects\Dodecacorrect.coord_systems_rel_Apriltag_fileCoM_semicolon.csv", obj_name="CoM")
-            elif shape == "Icosahedron":
-                marker_obj_dict = load_marker_obj_dict(r"C:\Users\wehao\Downloads\Objects\Truncasted icosahedron.coord_systems_rel_Apriltag_fileCoM_semicolon.csv", obj_name="CoM")
-            elif shape == "Winged":
-                marker_obj_dict = load_marker_obj_dict(r"C:\Users\wehao\Downloads\Objects\LFD_handle_REV-1.1_WC.coord_systems_rel_test_fileCoM_semicolon_version4.csv", obj_name="CoM")
-            base_plate_dict = load_marker_obj_dict(r"C:\Users\wehao\Downloads\Objects\baseplate(Correct orientation).coord_systems_rel_Trial_fileCoM_semicolon.csv", obj_name="CoM")
-            for c in dL:  
-                for l in range(c.corners.shape[0]):
-                    cv2.circle(frame_left, center=(int(c.corners[l][0]), int(c.corners[l][1])), radius=5, color=(0, 0,250))
-
-                if c.tag_id in sizeByShape["BasePlate"]:
-                    mids_base_left.append(c.tag_id)
-                    markerPose(c.tag_id, "BasePlate", c.corners, c.center, frame_left, cameraMatrixLeft, distortionCoefficientsLeft, T_cam_base_left)
-
-                if c.tag_id in sizeByShape[shape]:
-                    mids_obj_left.append(c.tag_id)
-                    markerPose(c.tag_id, shape, c.corners, c.center, frame_left, cameraMatrixLeft, distortionCoefficientsLeft, T_cam_marker_meas_left)
-
-                
-
-            Tvec_obj_left = posePicker(mids_obj_left, T_cam_marker_meas_left, frame_left, cameraMatrixLeft, distortionCoefficientsLeft, marker_obj_dict, "left")
-            if Tvec_obj_left is not None:
-                Tvec_ee_left = Tvec_obj_left @ np.linalg.inv(marker_obj_dict[Endeffector])
-                t_ee_left = Tvec_ee_left[:3, 3]
-                r_ee_left, _ = cv2.Rodrigues(Tvec_ee_left[:3, :3])
-                cv2.drawFrameAxes(frame_left, cameraMatrixLeft, distortionCoefficientsLeft, r_ee_left, t_ee_left, 0.02)
-
-            if mids_base_left:
-                Tvec_base_left = posePicker(mids_base_left, T_cam_base_left, frame_left, cameraMatrixLeft, distortionCoefficientsLeft, base_plate_dict, "left")
-                if Tvec_base_left is not None and T_base_reference is None:
-                    T_base_reference = Tvec_base_left.copy()
-
-
-            if Tvec_ee_left is not None and T_base_reference is not None:
-                Tvec_base_obj_left = (
-                    np.linalg.inv(T_base_reference)
-                    @ Tvec_ee_left
-                )
-                Tvec_pose_left[frame_position] = Tvec_base_obj_left.copy()
-
-
-            else:
-                Tvec_pose_left[frame_position] = None     
-
-
-            for d in dR:  
-                for f in range(d.corners.shape[0]):
-                    cv2.circle(frame_right, center=(int(d.corners[f][0]), int(d.corners[f][1])), radius=5, color=(0, 0,250))
-                if d.tag_id in sizeByShape["BasePlate"]:
-                    mids_base_right.append(d.tag_id)
-                    markerPose(d.tag_id, "BasePlate", d.corners, d.center, frame_right, cameraMatrixRight, distortionCoefficientsRight, T_cam_base_right)
-
-                if d.tag_id in sizeByShape[shape]:
-                    mids_obj_right.append(d.tag_id)
-                    markerPose(d.tag_id, shape, d.corners, d.center, frame_right, cameraMatrixRight, distortionCoefficientsRight, T_cam_marker_meas_right)
-
-            Tvec_obj_right = posePicker(mids_obj_right, T_cam_marker_meas_right, frame_right, cameraMatrixRight, distortionCoefficientsRight, marker_obj_dict, "right")
-            if Tvec_obj_right is not None:
-                Tvec_ee_right = Tvec_obj_right @ np.linalg.inv(marker_obj_dict[Endeffector])
-                t_ee = Tvec_ee_right[:3, 3]
-                r_ee, _ = cv2.Rodrigues(Tvec_ee_right[:3, :3])
-                cv2.drawFrameAxes(frame_right, cameraMatrixRight, distortionCoefficientsRight, r_ee, t_ee, 0.02)
-
-            if mids_base_right:
-                Tvec_base_right = posePicker(mids_base_right, T_cam_base_right, frame_right, cameraMatrixRight, distortionCoefficientsRight, base_plate_dict, "right")
-
-            if Tvec_ee_right is not None and Tvec_base_right is not None:
-                    Tvec_base_obj_right = np.linalg.inv(Tvec_base_right) @ Tvec_ee_right
-                    Tvec_pose_right[frame_position] = Tvec_base_obj_right.copy()
-            else:
-                Tvec_pose_right[frame_position] = None   
-
-
-
-            cv2.imshow('detecting markers left', frame_right)
-            cv2.imshow('detecting markers right', frame_right)
-
-            if cv2.waitKey(1) & 0xFF == ord("q"):
-                break
-        elif err == sl.ERROR_CODE.END_OF_SVOFILE_REACHED:
-            print("End of SVO reached")
-            break
-
-    print(used_clahe_L, used_clahe_R)
-
-    print(f"Currently inspecting:"
-          f"{tag + ' ' if tag else ' '}"
-            f"{shape + " at "}"
-            f"{degrees + "°" + ' ' if degrees else ''}" 
-            f"{distance}m")
 
     cv2.destroyAllWindows()
+    return T_base_reference, Tvec_pose_left
+
+
+        
+        
+        
 
 # To avoid trouble with the already programmed code
 Endeffector = 000
-
+T_base_reference = None
+contour_name = None
 shape = ["Square", "Dodecahedron", "Icosahedron", "Winged"]
 distance = ["0.25", "0.5", "0.75", "1"]
 degrees = ["10", "20", "30", "40"]
 degrees = ["10", "20", "30", "40", "45"]
 tag = ["Aruco", "Apriltag"]
-folder = ["First day", "Second day", "Straight", "Rectangle", "Roll"]
-experiments = ["Straight", "Rectangle", "Roll"]
+folder = ["First day", "Second day", "Straight"]
+experiments = ["Straight", "Rectangle", "Roll", "Contour (HemiSphere)" , "Contour (Skates)", "Draw", "Railroad"]
+roll_experiments = ["-X", "+X", "-Y", "+Y", "-Z", "+Z"]
+
 Tvec_pose_left = {}
 Tvec_pose_right = {}
-i = 0
+experiment_i = 0
+frame_i = 0
+csv_file = {}
 EPS = 1E-6
+step = 30
+axis_length = 0.03
+hemi_sphere_length = 72 / 1000
+skate_length = 53 / 1000
+Zed = False
+Png = False
+csv_save_path = Path(r"C:\Users\wehao\Downloads\Python\Pathing files")
+
 
 fx1 = 772.2
 fy1 = 772.345
@@ -532,7 +892,7 @@ k24 = 0.0000
 k25 = -0.0000
 k26 = 0.0000
 
-i = 0
+
 
 counters = {
     "left_missing": 0,
@@ -584,7 +944,7 @@ if int(choice) == 1:
                     if f.is_file() and f.suffix.lower() == ".png":
                         i+=1
                         print("Current iteration", i)
-                        detection(f, shape_used[x], distance[l],)
+                        Tvec_pose_left  = detection(f, shape_used[x], distance[l],)
             
 elif int(choice) == 2:
         distance = distance [0:2]
@@ -597,136 +957,213 @@ elif int(choice) == 2:
                             if f.is_file() and f.suffix.lower() == ".png":
                                 i+=1
                                 print("Current iteration", i)
-                                detection(f, shape_used[x], distance[l], tag[1], degrees[d])
+                                Tvec_pose_left = detection(f, shape_used[x], distance[l], tag[1], degrees[d])
 elif int(choice) == 3:
-        experiment_number = int(input("Choose experiment: Straight(1), Rectangle(2), Roll(3)"))
-        newImgPath = img_path / "Winged" / experiments[int(experiment_number) - 1]
+        T_base_reference = None
+        Tvec_pose_left.clear()
+        experiment_number = int(input("Choose experiment: Straight(1), Rectangle(2), Roll(3), Contour (Hemisphere)(4), Contour (Skates)(5),  Draw(6), Railroad(7)"))
+        newImgPath = img_path / "Winged" / experiments[experiment_number - 1]
         experiment_type = experiments[experiment_number-1]
         autoplay_choice = int(input("Autoplay: Active(1), Inactive(2)"))
         experimental_data = {}
+        axes_choice = int(input("Would you like axes with that?: Yes(1), No (2)"))
+
         for f in newImgPath.iterdir():
+            print(experiment_i, f.name)
             print("Found:", f.name)
-            if f.is_file() and f.suffix.lower() == ".svo2":
+            number_folders = len([folders for folders in newImgPath.iterdir() if folders.is_dir()])
+            if experiment_number == 3:
+                Roll_choice = input("Please choose from the following experiments: -X(1), +X(2), -Y(3), +Y(4), -Z(5), +Z(6)")
+                print(int(Roll_choice)-1)
+                Roll_choice = input("Please choose from the following experiments: -X(1), +X(2), -Y(3), +Y(4), -Z(5), +Z(6)")
+                for folder in sorted(Path(".").glob(f"**/*{roll_experiments[int(Roll_choice)-1]}")):
+                    for file in folder.iterdir():
+                        if file.is_file() and file.suffix.lower() == ".svo2":
+                            print(Path(file), "OKAY")
+                            Tvec_pose_left.clear()
+                            T_base_reference = None
+                            Zed = True
+                            zed_data = zed_picker(file, autoplay_choice)
+                            total_frames = zed.get_svo_number_of_frames()
+                            T_base_reference, Tvec_pose_left = detection("Winged",zed_data =  zed_data, T_base_reference = T_base_reference)
+                            zed.close()
+                            experiment_i += 1
+                            figure_plotting(Tvec_pose_left, experiment_i, file.name, axes_choice, experiments[experiment_number - 1],Roll = True)
+                            experimental_data[f"experiment {experiment_i}"]["name"]= Path(file.name).stem
+                
+                
+            elif f.is_file() and f.suffix.lower() == ".svo2":
+                Tvec_pose_left.clear()
+                T_base_reference = None
+                Zed = True
                 zed_data = zed_picker(f, autoplay_choice)
                 total_frames = zed.get_svo_number_of_frames()
-                i+=1
-                print("Current iteration", i)
-                Tvec_pose_left.clear()
-                
-                detection("Winged", zed_data)
+                T_base_reference, Tvec_pose_left = detection("Winged",zed_data =  zed_data, T_base_reference = T_base_reference)
                 zed.close()
-                print("Total frames:", total_frames)
-                frame_positions = sorted(Tvec_pose_left.keys())
+                experiment_i += 1
+                figure_plotting(Tvec_pose_left, experiment_i, f.name, axes_choice, experiments[experiment_number - 1])
+                experimental_data[f"experiment {experiment_i}"]["name"] = Path(f.name).stem
+            
                 
-                valid_frames = [
-                    frame
-                    for frame in sorted(Tvec_pose_left.keys())
-                    if Tvec_pose_left[frame] is not None
-                ]
+
+
+            elif f.is_dir():
+                Tvec_pose_left.clear()
+                T_base_reference = None
+                file_path = f/ "zed_zed_node_rgb_color_rect_image_compressed"
+                sorted_files = sorted([doc for doc in file_path.iterdir()], key = lambda doc : int(doc.stem))
+                png_files = list(file_path.glob("*.png"))
+                total_frames = len(png_files)
+                frame_i =0
+                experiment_i += 1
+                # K = input( "we interupt your usual program for urgent news")
+                if experiments[experiment_number - 1] == "Contour (HemiSphere)":
+                    contour_name = "hemisphere"
+
+                elif experiments[experiment_number - 1] == "Contour (Skates)":
+                    contour_name = "skates"
+
+                for file in sorted_files:
+                    Png = True
+                    frame_i+=1
+                    T_base_reference, Tvec_pose_left = detection("Winged", contour_name =  contour_name, path = file, number_files= total_frames, iteration = frame_i, T_base_reference = T_base_reference)
+                figure_plotting(Tvec_pose_left, experiment_i, f.name, axes_choice, experiments[experiment_number - 1])
+                experimental_data[f"experiment {experiment_i}"]["name"]= f.name
+                for comma in f.iterdir():
+                    if comma.suffix.lower() == ".csv":
+                        experimental_data[f"experiment {experiment_i}"]["csv"]= pd.read_csv(comma)
+
                 
-                positions = np.array([
-                    Tvec_pose_left[frame][:3, 3]
-                    for frame in valid_frames
-                    if Tvec_pose_left[frame] is not None
-                ])
+            print("Current iteration", experiment_i)
 
-                pose_data = np.array([
-                    H_to_pose(Tvec_pose_left[frame])
-                    for frame in valid_frames
-                    if Tvec_pose_left[frame] is not None
-                ])
+            print("Total frames:", total_frames)
 
-                experimental_data[f"experiment {i}"] = {
-                    "positions" : positions,
-                    "poses" : pose_data,
-                    "frames" : np.array(valid_frames)
-                }
-
-                x = positions[:, 0]
-                y = positions[:, 1]
-                z = positions[:, 2]
-                fig = plt.figure()
-                ax = fig.add_subplot(111, projection="3d")
-                ax.set_title(f"{experiments[experiment_number-1]} experiment(n={i})")
-                ax.plot(x, y, z)
-                ax.scatter(x[0], y[0], z[0], label="Start")
-                ax.scatter(x[-1], y[-1], z[-1], label="End")
-                max_range = max(
-                    x.max() - x.min(),
-                    y.max() - y.min(),
-                    z.max() - z.min()
-                )
-
-                # Centre of each axis
-                x_mid = (x.max() + x.min()) / 2
-                y_mid = (y.max() + y.min()) / 2
-                z_mid = (z.max() + z.min()) / 2
-
-                half = max_range / 2
-
-                ax.set_xlim(x_mid - half, x_mid + half)
-                ax.set_ylim(y_mid - half, y_mid + half)
-                ax.set_zlim(z_mid - half, z_mid + half)
-
-                ax.set_box_aspect((1, 1, 1))
-                ax.set_xlabel("X [m]")
-                ax.set_ylabel("Y [m]")
-                ax.set_zlabel("Z [m]")
-                ax.legend()
-        
-
-        n_points = 1000
-        common_progress = np.linspace(0,1,n_points)
         resampled_positions = []
         resampled_quaternions = []
         durations = []
         mean_quaternions = []
+        n_points = 1000
+        rgb_col = "zed.zed_node.rgb.color.rect.image.compressed"
+        fps = int(input("Please input a choice for fps. Only enter 0 if there is a CSV file available"))
+        for experiment_name, experiment in sorted(
+            experimental_data.items(),
+            key=lambda item: int(item[1]["name"].split("_")[-1])):
 
+            if experiment["csv"] is not None:
+                valid_rgb = (experiment["csv"][rgb_col].notna() & (experiment["csv"][rgb_col] != 0))
+                first_valid_idx = experiment["csv"].index[valid_rgb][0]
+                last_valid_idx = experiment["csv"].index[valid_rgb][-1]
+                csv_section = experiment["csv"].loc[first_valid_idx:last_valid_idx].copy()
+                temp_time = pd.to_datetime(csv_section["bota_driver_node.wrench.timestamp"])
+                time_sec = (temp_time - temp_time.iloc[0]).dt.total_seconds().to_numpy()
+                common_progress = time_sec / time_sec[-1]
+            else:
+                n_points = 1000
+                common_progress = np.linspace(0,1,n_points)
+                
+            
 
-
-        for experiment in experimental_data.values():
+            mean_progress = np.linspace(0,1,n_points)
             t = np.asarray([experiment["frames"]], dtype = float).flatten()
-            rotational_progress = np.linspace(0, 1, len(experiment["poses"]))
+
+            progress = (t-t[0])/(t[-1]-t[0])
             rotations = R.from_quat(experiment["poses"])  
-            slerp = Slerp(rotational_progress, rotations)
-            rotation_interp = slerp(common_progress)
-            quat_interp = rotation_interp.as_quat()
+            slerp = Slerp(progress, rotations)
+
+            quat_interp = slerp(common_progress).as_quat()
             position = np.asarray([experiment["positions"]], dtype = float)
             position = np.squeeze(position)
-            translational_progress = (t-t[0])/(t[-1]-t[0])
-            x = np.interp(common_progress, translational_progress ,position[:, 0])
-            y = np.interp(common_progress, translational_progress, position[:,1])
-            z = np.interp(common_progress, translational_progress, position[:,2])
 
-            resampled = np.column_stack([x, y, z])
-            resampled_positions.append(resampled)
+            x = np.interp(common_progress, progress, position[:, 0])
+            y = np.interp(common_progress, progress, position[:,1])
+            z = np.interp(common_progress, progress, position[:,2])
+
+            x_mean = np.interp(mean_progress, progress, position[:, 0])
+            y_mean = np.interp(mean_progress, progress, position[:,1])
+            z_mean = np.interp(mean_progress, progress, position[:,2])
+            quat_mean_interp = slerp(mean_progress).as_quat()
+
+            resampled_positions.append(np.column_stack([x_mean, y_mean, z_mean]))
             durations.append(t[-1]-t[0])
-            resampled_quaternions.append(quat_interp)
-        resampled_quaternions = np.array(resampled_quaternions)
-        median_duration = np.median(durations)/60
-        for i in range(len(common_progress)):
-            rotations_at_i = R.from_quat(resampled_quaternions[:, i, :])
-            mean_rotation = rotations_at_i.mean()
+            resampled_quaternions.append(quat_mean_interp)
 
-            mean_quaternions.append(mean_rotation.as_quat())
-        mean_quaternions = np.array(mean_quaternions)
-        time_spline = common_progress * median_duration
+            
 
-        time_sec_int = time_spline.astype(int)
-        ns_time_spline = (time_spline - time_sec_int)* 1000000000
-        int_ns_time = ns_time_spline.astype(int)
 
+            if experiment["csv"] is not None: 
+                time_spline = time_sec
+                time_sec_int = (csv_section["bota_driver_node.wrench.header.stamp.sec"]).to_numpy()
+                int_ns_time = (csv_section["bota_driver_node.wrench.header.stamp.nanosec"]).to_numpy()
+                fx = (csv_section["bota_driver_node.wrench.wrench.force.x"]).to_numpy()
+                fy = (csv_section["bota_driver_node.wrench.wrench.force.y"]).to_numpy()
+                fz = (csv_section["bota_driver_node.wrench.wrench.force.z"]).to_numpy()
+                tau_x = (csv_section["bota_driver_node.wrench.wrench.torque.x"]).to_numpy()
+                tau_y = (csv_section["bota_driver_node.wrench.wrench.torque.y"]).to_numpy()
+                tau_z = (csv_section["bota_driver_node.wrench.wrench.torque.z"]).to_numpy()
+                individual_data = {
+                    "NS_1.franka_robot_state_broadcaster.current_pose.header.stamp.sec" : time_sec_int,
+                    "NS_1.franka_robot_state_broadcaster.current_pose.header.stamp.nanosec" : int_ns_time,
+                    "NS_1.franka_robot_state_broadcaster.current_pose.pose.orientation.w" : quat_interp[:,3],
+                    "NS_1.franka_robot_state_broadcaster.current_pose.pose.orientation.x" : quat_interp[:,0],
+                    "NS_1.franka_robot_state_broadcaster.current_pose.pose.orientation.y" : quat_interp[:,1],
+                    "NS_1.franka_robot_state_broadcaster.current_pose.pose.orientation.z" : quat_interp[:,2],
+                    "NS_1.franka_robot_state_broadcaster.current_pose.pose.position.x" : x,
+                    "NS_1.franka_robot_state_broadcaster.current_pose.pose.position.y" : y,
+                    "NS_1.franka_robot_state_broadcaster.current_pose.pose.position.z" : z,
+                    "bota_post.wrench_body_compensated.wrench.torque.x" : tau_x, 
+                    "bota_post.wrench_body_compensated.wrench.torque.y" : tau_y,
+                    "bota_post.wrench_body_compensated.wrench.torque.z" : tau_z,
+                    "bota_post.wrench_body_compensated.wrench.force.x" : fx,
+                    "bota_post.wrench_body_compensated.wrench.force.y" : fy,
+                    "bota_post.wrench_body_compensated.wrench.force.z" : fz
+                }
+
+                df = pd.DataFrame(individual_data)
+                df.to_csv(csv_save_path/experiments[experiment_number-1]/f"Trajectory {experiments[experiment_number-1]} {experiment_name}.csv", index = False)
+
+                
+            else:
+                median_duration = np.median(durations)/fps
+                time_spline = common_progress * median_duration
+                time_sec_int = time_spline.astype(int)
+                ns_time_spline = ((time_spline - time_sec_int)* 1000000000).astype(int)
+                smoothed_experimental_data = {
+                    "NS_1.franka_robot_state_broadcaster.current_pose.header.stamp.sec" : time_sec_int,
+                    "NS_1.franka_robot_state_broadcaster.current_pose.header.stamp.nanosec" : ns_time_spline,
+                    "NS_1.franka_robot_state_broadcaster.current_pose.pose.position.x" : None,
+                    "NS_1.franka_robot_state_broadcaster.current_pose.pose.position.y" : None,
+                    "NS_1.franka_robot_state_broadcaster.current_pose.pose.position.z" : None,
+                    "NS_1.franka_robot_state_broadcaster.current_pose.pose.orientation.w" : None,
+                    "NS_1.franka_robot_state_broadcaster.current_pose.pose.orientation.x" : None,
+                    "NS_1.franka_robot_state_broadcaster.current_pose.pose.orientation.y" : None,
+                    "NS_1.franka_robot_state_broadcaster.current_pose.pose.orientation.z" : None,
+                }
+
+
+        mean_quaternions = []
+
+        
         resampled_positions = np.array(resampled_positions)
         mean_trajectory = np.mean(resampled_positions, axis = 0)
-        std_trajectory = np.std(resampled_positions, axis=0)
-        x_spline = make_smoothing_spline(common_progress, mean_trajectory[:, 0], lam=0.00001)
-        y_spline = make_smoothing_spline(common_progress, mean_trajectory[:, 1], lam=0.00001)
-        z_spline = make_smoothing_spline(common_progress, mean_trajectory[:, 2], lam=0.00001)
+        std_trajectory = np.std(resampled_positions, axis=0)    
+        resampled_quaternions = np.array(resampled_quaternions)
+        for i in range(len(mean_progress)):
+            rotations_at_i = R.from_quat(resampled_quaternions[:, i, :])
+            mean_rotation = rotations_at_i.mean()
+            mean_quaternions.append(mean_rotation.as_quat())
+
+        mean_quaternions = np.array(mean_quaternions)
 
 
-        x_smooth = x_spline(common_progress)
-        y_smooth = y_spline(common_progress)
-        z_smooth = z_spline(common_progress)
+
+        x_spline = make_smoothing_spline(mean_progress, mean_trajectory[:, 0], lam=0.00005)
+        y_spline = make_smoothing_spline(mean_progress, mean_trajectory[:, 1], lam=0.00005)
+        z_spline = make_smoothing_spline(mean_progress, mean_trajectory[:, 2], lam=0.00005)
+
+
+        x_smooth = x_spline(mean_progress)
+        y_smooth = y_spline(mean_progress)
+        z_smooth = z_spline(mean_progress)
 
         fig = plt.figure()
         ax = fig.add_subplot(111, projection="3d")
@@ -737,8 +1174,7 @@ elif int(choice) == 3:
         max_range = max(
             mean_trajectory[:,0].max() - mean_trajectory[:,0].min(),
             mean_trajectory[:,1].max() - mean_trajectory[:,1].min(),
-            mean_trajectory[:,2].max() - mean_trajectory[:,2].min()
-        )
+            mean_trajectory[:,2].max() - mean_trajectory[:,2].min())
 
         # Centre of each axis
         x_mid = ( mean_trajectory[:,0].max() +  mean_trajectory[:,0].min()) / 2
@@ -763,9 +1199,8 @@ elif int(choice) == 3:
             label="Spline"
         )
 
-        step = 30
-        axis_length = 0.03
-        for i in range(0,len(quat_interp),step):
+
+        for i in range(0,len(mean_quaternions),step):
             rot = R.from_quat(mean_quaternions[i])
             R_mat = rot.as_matrix()
 
@@ -787,6 +1222,7 @@ elif int(choice) == 3:
                 x_smooth[i], y_smooth[i], z_smooth[i],
                 z_axis[0], z_axis[1], z_axis[2]
             )
+
         ax.legend()
         
         plt.show()
@@ -796,21 +1232,18 @@ elif int(choice) == 3:
 
         print(mean_trajectory[-1])
         print([x_smooth[-1], y_smooth[-1], z_smooth[-1]])
+        if experiment["csv"] is None: 
+            smoothed_experimental_data["NS_1.franka_robot_state_broadcaster.current_pose.pose.position.x"] = x_smooth
+            smoothed_experimental_data["NS_1.franka_robot_state_broadcaster.current_pose.pose.position.y"] = y_smooth
+            smoothed_experimental_data["NS_1.franka_robot_state_broadcaster.current_pose.pose.position.z"] = z_smooth
+            smoothed_experimental_data["NS_1.franka_robot_state_broadcaster.current_pose.pose.orientation.w"] = mean_quaternions[:,3],
+            smoothed_experimental_data["NS_1.franka_robot_state_broadcaster.current_pose.pose.orientation.x"] = mean_quaternions[:,0],
+            smoothed_experimental_data["NS_1.franka_robot_state_broadcaster.current_pose.pose.orientation.y"] = mean_quaternions[:,1],
+            smoothed_experimental_data["NS_1.franka_robot_state_broadcaster.current_pose.pose.orientation.z"] = mean_quaternions[:,2],
 
-        smoothed_experimental_data = {
-            "NS_1.franka_robot_state_broadcaster.current_pose.header.stamp.sec" : time_sec_int,
-            "NS_1.franka_robot_state_broadcaster.current_pose.header.stamp.nanosec" : int_ns_time,
-            "NS_1.franka_robot_state_broadcaster.current_pose.pose.orientation.w" : mean_quaternions[:,0],
-            "NS_1.franka_robot_state_broadcaster.current_pose.pose.orientation.x" : mean_quaternions[:,1],
-            "NS_1.franka_robot_state_broadcaster.current_pose.pose.orientation.y" : mean_quaternions[:,2],
-            "NS_1.franka_robot_state_broadcaster.current_pose.pose.orientation.z" : mean_quaternions[:,3],
-            "NS_1.franka_robot_state_broadcaster.current_pose.pose.position.x" : x_smooth,
-            "NS_1.franka_robot_state_broadcaster.current_pose.pose.position.y" : y_smooth,
-            "NS_1.franka_robot_state_broadcaster.current_pose.pose.position.z" : z_smooth
-        }
-        df = pd.DataFrame(smoothed_experimental_data)
-        df.to_csv(f"Trajectory {experiments[int(experiment_number) - 1]}.csv", index = False)
-                                
+            df = pd.DataFrame(smoothed_experimental_data)
+            df.to_csv(csv_save_path/experiments[experiment_number-1]/f"Trajectory {experiments[experiment_number-1]} {experiment_name}.csv", index = False)
+                                    
 print("Markers missed left", counters["left_missing"],"/", counters["total"])
 print("Markers missed right", counters["right_missing"],"/", counters["total"])
 print("Orientation left object frame correctness", counters["left_correct_objectframe"],"/", counters["total"]-counters["left_missing"])
