@@ -1247,7 +1247,7 @@ def process_frame(iteration, T_base_reference, shape, allowed_left,
             elif frame_contour_name == "hemisphere":
                 marker_obj_dict[Endeffector][2, 3] = marker_obj_dict[Endeffector][2, 3] - hemi_sphere_length
         # A seperate loader for the base plate
-        base_plate_dict = load_marker_obj_dict(r"C:\Users\BigBoi\Downloads\Objects\baseplate(Correct orientation).coord_systems_rel_Trial_fileCoM_semicolon.csv", obj_name="CoM")
+        base_plate_dict = load_marker_obj_dict(r"C:\Users\BigBoi\Downloads\Python\Tracking\baseplate(Correct orientation).coord_systems_rel_Trial_fileCoM_semicolon.csv", obj_name="CoM")
 
         
         # code starts for the left camera (but both do the same thing)
